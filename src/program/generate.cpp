@@ -555,8 +555,32 @@ void rss_probe(const char* where) {
 }
 
 bool refill_blocking() {
-    static const bool v = std::getenv("STRATA_REFILL_BLOCKING") != nullptr;
+    // STRATA_MMQ_REFILL_BOUNCE also forces blocking: the bounce below uses ONE staging buffer, which is only
+    // safe while the copy it feeds is synchronous.
+    static const bool v = std::getenv("STRATA_REFILL_BLOCKING") != nullptr ||
+                          std::getenv("STRATA_MMQ_REFILL_BOUNCE") != nullptr;
     return v;
+}
+
+/// STRATA_MMQ_REFILL_BOUNCE: copy a runtime refill through a freshly pinned buffer, as the profile fill does
+/// under STRATA_MMQ_CACHE_BOUNCE. The direct copy from the registered arena is what corrupts expert slots on
+/// this VM (measured: 16 of 2,912 slots wrong after a direct upload, 0 through a bounce).
+const uint8_t* refill_bounce(const uint8_t* b, int64_t bytes) {
+    if (b == nullptr || bytes <= 0 || std::getenv("STRATA_MMQ_REFILL_BOUNCE") == nullptr) return b;
+    static uint8_t* buf = nullptr;
+    static size_t cap = 0;
+    if (cap < (size_t) bytes) {
+        if (buf != nullptr) cudaFreeHost(buf);
+        buf = nullptr;
+        cap = 0;
+        if (cudaHostAlloc((void**) &buf, (size_t) bytes, cudaHostAllocDefault) != cudaSuccess) {
+            buf = nullptr;
+            return b;
+        }
+        cap = (size_t) bytes;
+    }
+    std::memcpy(buf, b, (size_t) bytes);
+    return buf;
 }
 
 using Clock = std::chrono::steady_clock;
@@ -8024,6 +8048,15 @@ int main(int argc, char** argv) {
         }
         const auto fill_t0 = std::chrono::steady_clock::now();
         uint64_t fill_bytes = 0;
+        void* fill_staging = nullptr;
+        const size_t fill_staging_bytes = (size_t) strata::kernels::cpu::expert_layout().max_blob;
+        if (std::getenv("STRATA_MMQ_CACHE_BOUNCE")) {
+            if (cudaHostAlloc(&fill_staging, fill_staging_bytes, cudaHostAllocDefault) != cudaSuccess) {
+                std::fprintf(stderr, "MMQ cache: could not allocate the profile fill staging buffer\n");
+                return 1;
+            }
+        }
+        const std::unique_ptr<void, decltype(&cudaFreeHost)> fill_staging_scope(fill_staging, cudaFreeHost);
         if (nib::any_on()) {   // STRATA_EXPERT_NIBBLE: the converted layers' pairs go through the 4-bit fill instead
             int64_t conv = 0;
             for (int64_t i = 0; i < want; ++i) conv += nib::layer(profile[(size_t) i].first).on ? 1 : 0;
@@ -8044,16 +8077,21 @@ int main(int argc, char** argv) {
                 if (per_layer) continue;
                 break;
             }
-            const uint8_t* b = srcp->blob_stable(profile[(size_t) i].first, profile[(size_t) i].second);
+            const int64_t layer = profile[(size_t) i].first;
+            const size_t blob_bytes = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(layer);
+            const uint8_t* b = srcp->blob_stable(layer, profile[(size_t) i].second);
             const bool nib_pair = nib_x.active() && nib::layer(profile[(size_t) i].first).on;   // STRATA_EXPERT_NIBBLE
+            if (b && fill_staging && !nib_pair) {
+                std::memcpy(fill_staging, b, blob_bytes);
+                b = static_cast<const uint8_t*>(fill_staging);
+            }
             if (b == nullptr || !(nib_pair ? nib_x.add(profile[(size_t) i].first, profile[(size_t) i].second, slot, b, err)
-                                           : xcache.fill_slot_blocking(slot, b, err,
-                    (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first)))) {
+                                           : xcache.fill_slot_blocking(slot, b, err, (int64_t) blob_bytes))) {
                 std::fprintf(stderr, "strata generate: the profile fill failed at pair %lld: %s\n",
                              (long long) i, err.c_str());
                 return 1;
             }
-            fill_bytes += strata::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first);
+            fill_bytes += blob_bytes;
             ++prefilled;
         }
         if (nib_x.active() && !nib_x.finish(err)) {
@@ -16829,6 +16867,7 @@ int main(int argc, char** argv) {
                     }
                     const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
                     const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
+                    b = refill_bounce(b, nb);
                     if (b == nullptr || !(refill_blocking() ? p.cache->fill_slot_blocking(slot, b, e, nb)
                                                             : p.cache->fill_slot_queued(slot, b, e, nb)))
                         return false;
@@ -20186,6 +20225,7 @@ int main(int argc, char** argv) {
             for (const auto& [i, slot] : lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
                 const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
                 const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
+                b = refill_bounce(b, nb);
                 if (b == nullptr || !(refill_blocking() ? xcache.fill_slot_blocking(slot, b, err, nb)
                                                         : xcache.fill_slot_queued(slot, b, err, nb))) {
                     std::fprintf(stderr, "strata generate: refilling a lent slot failed: %s\n", err.c_str());
