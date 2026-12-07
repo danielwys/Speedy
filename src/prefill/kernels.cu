@@ -2334,9 +2334,14 @@ __global__ void moe_combine_kernel(const float* __restrict__ Dm, const int32_t* 
     for (int k = 0; k < TOPK; ++k) {
         const int64_t r = slot[t * TOPK + k];
         const float v = row_sd ? Dm[r * N + d] * row_sd[r] : Dm[r * N + d];   // the product scale_down_rows stored
-        s = fmaf(w[t * TOPK + k], v, s);
+        // #879 containment: a non-finite weight or expert output is already garbage. Dropping the term keeps the
+        // request alive with one expert's contribution missing instead of turning one token into a NaN that costs
+        // the whole prompt. Finite results are bit-identical (this only ever discards non-finite terms).
+        const float wv = w[t * TOPK + k];
+        if (isfinite(wv) && isfinite(v)) s = fmaf(wv, v, s);
     }
-    bo[i] = s + shared[i] * sigm(sg[t]);
+    const float shv = shared[i] * sigm(sg[t]);
+    bo[i] = s + (isfinite(shv) ? shv : 0.0f);   // #879 containment: never fold a non-finite shared term in
 }
 
 // W (X5): four columns per thread, one float4 load per slot; the per-element expression and the k order are unchanged
@@ -2363,12 +2368,20 @@ __global__ void moe_combine4_kernel(const float* __restrict__ Dm, const int32_t*
     }
 #pragma unroll
     for (int k = 0; k < TOPK; ++k) {
-        s.x = fmaf(ww[k], v[k].x, s.x); s.y = fmaf(ww[k], v[k].y, s.y);
-        s.z = fmaf(ww[k], v[k].z, s.z); s.w = fmaf(ww[k], v[k].w, s.w);
+        // #879 containment (as moe_combine_kernel): drop a non-finite term; finite results are bit-identical
+        if (!isfinite(ww[k])) continue;
+        if (isfinite(v[k].x)) s.x = fmaf(ww[k], v[k].x, s.x);
+        if (isfinite(v[k].y)) s.y = fmaf(ww[k], v[k].y, s.y);
+        if (isfinite(v[k].z)) s.z = fmaf(ww[k], v[k].z, s.z);
+        if (isfinite(v[k].w)) s.w = fmaf(ww[k], v[k].w, s.w);
     }
     const float g = sigm(sg[t]);
     const float4 sh = shared[i];
-    bo[i] = make_float4(s.x + sh.x * g, s.y + sh.y * g, s.z + sh.z * g, s.w + sh.w * g);
+    // #879 containment: a non-finite shared term contributes zero instead of poisoning the row
+    bo[i] = make_float4(s.x + (isfinite(sh.x * g) ? sh.x * g : 0.0f),
+                        s.y + (isfinite(sh.y * g) ? sh.y * g : 0.0f),
+                        s.z + (isfinite(sh.z * g) ? sh.z * g : 0.0f),
+                        s.w + (isfinite(sh.w * g) ? sh.w * g : 0.0f));
 }
 
 __global__ void moe_shared_init_kernel(const float* __restrict__ shared, const float* __restrict__ sg,

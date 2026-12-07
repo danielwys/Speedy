@@ -47,20 +47,23 @@ __global__ void combine(const float* __restrict__ parts, const float* __restrict
     // ZADD: a part is 0.0f + hit (the zeroed row plus moe_hit_add of the verify window), rounded as that add
     float p0 = parts[col];
     if (ZADD) p0 = 0.0f + p0;
-    float sum = p0 * weights[0];
+    // #879 containment: a non-finite weight or expert output is already garbage. Dropping the term keeps the
+    // request alive with one expert's contribution missing instead of turning one token into a NaN that poisons
+    // the residual, then every layer above. Finite results are bit-identical (only non-finite terms are dropped).
+    float sum = (isfinite(p0) && isfinite(weights[0])) ? p0 * weights[0] : 0.0f;
     for (int expert = 1; expert < k; ++expert) {
         float p = parts[int64_t(expert) * n_embd + col];
         if (ZADD) p = 0.0f + p;
-        sum += p * weights[expert];
+        if (isfinite(p) && isfinite(weights[expert])) sum += p * weights[expert];
     }
     if constexpr (GATED) {
         // contraction off in this block only: the product is rounded on its own (scale_rows' store), then added
 #pragma clang fp contract(off)
         const float g = __fdividef(1.0f, 1.0f + __expf(-sg[tk]));
         const float sh = shared[col] * g;
-        sum += sh;
+        if (isfinite(sh)) sum += sh;   // #879 containment
     } else {
-        if (shared) sum += shared[col];
+        if (shared && isfinite(shared[col])) sum += shared[col];   // #879 containment
     }
     output[col] = sum;
 }
@@ -76,7 +79,10 @@ __global__ void combine_k10_vec4(const float4* __restrict__ parts4, const float*
     if (c4 >= n4) return;
     const float w0 = __ldg(weights + 0);
     const float4 p0 = parts4[c4];
-    float4 sum = make_float4(p0.x * w0, p0.y * w0, p0.z * w0, p0.w * w0);
+    // #879 containment (see combine): drop non-finite terms; finite results are bit-identical
+    const bool w0ok = isfinite(w0);
+    float4 sum = make_float4(w0ok && isfinite(p0.x) ? p0.x * w0 : 0.0f, w0ok && isfinite(p0.y) ? p0.y * w0 : 0.0f,
+                             w0ok && isfinite(p0.z) ? p0.z * w0 : 0.0f, w0ok && isfinite(p0.w) ? p0.w * w0 : 0.0f);
 #pragma unroll
     for (int expert = 1; expert < 10; ++expert) {
         const float w = __ldg(weights + expert);
@@ -84,16 +90,17 @@ __global__ void combine_k10_vec4(const float4* __restrict__ parts4, const float*
         // the documented contract spelled out: the first product rounded, then one FMA per expert in order. Left to the
         // compiler's contraction, a build may fuse a different product (gfx1151: the float4 kernel then differed from the
         // scalar one, native_multi_parity)
-        sum.x = fmaf(p.x, w, sum.x);
-        sum.y = fmaf(p.y, w, sum.y);
-        sum.z = fmaf(p.z, w, sum.z);
-        sum.w = fmaf(p.w, w, sum.w);
+        if (!isfinite(w)) continue;   // #879 containment
+        if (isfinite(p.x)) sum.x = fmaf(p.x, w, sum.x);
+        if (isfinite(p.y)) sum.y = fmaf(p.y, w, sum.y);
+        if (isfinite(p.z)) sum.z = fmaf(p.z, w, sum.z);
+        if (isfinite(p.w)) sum.w = fmaf(p.w, w, sum.w);
     }
-    const float4 sh = shared4[c4];
-    sum.x += sh.x;
-    sum.y += sh.y;
-    sum.z += sh.z;
-    sum.w += sh.w;
+    const float4 sh = shared4[c4];   // #879 containment on the shared term
+    sum.x += isfinite(sh.x) ? sh.x : 0.0f;
+    sum.y += isfinite(sh.y) ? sh.y : 0.0f;
+    sum.z += isfinite(sh.z) ? sh.z : 0.0f;
+    sum.w += isfinite(sh.w) ? sh.w : 0.0f;
     output4[c4] = sum;
 }
 #if defined(__HIPCC__)   // the CPU-share combine is an RDNA3-port path (STRATA_COMBINE_CPU); not in the CUDA image
